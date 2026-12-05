@@ -40,6 +40,31 @@
   .app > .top { grid-column: 1 / -1; }
   .app > .board { grid-column: 3; grid-row: 2; min-width: 0; } .app > .insp { grid-column: 3; grid-row: 3; min-width: 0; }
 
+  /* ---- the snapshot bank: a column on the right, in every layout ------------------------------------------- */
+  .app.with-bank { padding-right: 340px; }
+  .bankpane { position: fixed; top: 58px; right: 0; bottom: 0; width: 340px; z-index: 6; overflow-y: auto; padding: 12px; border-left: 1px solid var(--line); background: var(--panel); user-select: none; }
+  .bankpane[hidden] { display: none; }
+  .bankpane h3 { display: flex; justify-content: space-between; align-items: center; margin: 4px 0 8px; font-size: 13px; color: var(--dim); font-weight: 600; }
+  .bankpane h3 button { font-size: 11.5px; padding: 3px 8px; border-radius: 6px; background: var(--raise); }
+  .bankgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 16px; }
+  .bankcard { position: relative; min-width: 0; padding: 7px 10px; border-radius: 8px; background: var(--raise); border: 1px solid transparent; cursor: pointer; }
+  .bankcard.cur { border-color: var(--unbound); }
+  .bankcard.over { outline: 2px dashed var(--unbound); }
+  .bankcard.lifted { opacity: .4; }
+  .bankcard small { display: block; color: var(--faint); font-size: 10.5px; }
+  .bankcard b { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bankcard span { margin-right: 8px; color: var(--dim); font-size: 11px; }
+  .bankcard input { width: 100%; background: var(--panel); border: 1px solid var(--unbound); border-radius: 4px; color: var(--ink); font: inherit; font-weight: 600; }
+  .bankacts { position: absolute; top: 4px; right: 4px; display: none; gap: 4px; }
+  .bankcard:hover .bankacts { display: flex; }
+  .bankacts button { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: var(--raise2); }
+  .bankchips { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 9px; }
+  .bankchips button { font-size: 12px; padding: 3px 9px; border-radius: 7px; background: var(--raise); }
+  .bankchips button.on { background: var(--raise2); box-shadow: 0 0 0 1px var(--unbound); }
+  .bankchips button.over { outline: 2px dashed var(--unbound); }
+  .bankpane input.newfolder { width: 120px; background: var(--raise); border: 1px solid var(--unbound); border-radius: 7px; color: var(--ink); font: inherit; font-size: 12px; padding: 2px 8px; }
+  .bankpane p { color: var(--faint); font-size: 12px; line-height: 1.45; margin: 0 0 12px; }
+
   /* ---- the library rail and its drawer ------------------------------------------------------------------- */
   .rail { grid-column: 1; grid-row: 2 / 4; border-right: 1px solid var(--line); background: var(--panel); display: grid; align-content: start; gap: 4px; padding: 10px 6px; }
   .rail button { display: grid; justify-items: center; gap: 4px; padding: 9px 0 7px; border-radius: 9px; color: var(--dim); font-size: 10.5px; }
@@ -1103,6 +1128,8 @@
     <aside class="drawer" id="drawer" aria-label="On the Floor" hidden></aside>
     <div class="toolbox" id="toolbox" aria-label="Tools" hidden></div>
   </div>
+
+  <aside class="bankpane" id="bankpane" aria-label="Snapshot bank" hidden></aside>
 
   <section class="board" id="board" aria-label="Signal chain"></section>
 
@@ -3515,8 +3542,120 @@ function toolClosed() {
   if (Date.now() - toolAskedAt < 2500) { syncTool(); return; }
   if (was) setView('close', was);
 }
+// ---- the snapshot bank (snapshot_bank.Panel): the preset's eight snapshots and the ones kept for it on this PC -------
+let bankOpen = false, bankFolder = '', bankNaming = null, shownBank = '', bankAskedAt = 0;
+const BANK_ICON = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="6" height="6" rx="1"/><rect x="11" y="3" width="6" height="6" rx="1"/><rect x="3" y="11" width="6" height="6" rx="1"/><rect x="11" y="11" width="6" height="6" rx="1"/></svg>';
+function bankButton(cls) {
+  const b = el('button', [cls, bankOpen ? 'on' : ''].join(' ').trim());
+  b.innerHTML = BANK_ICON; b.append('Snapshots'); b.title = 'Snapshots and this preset’s snapshot bank'; b.setAttribute('aria-pressed', bankOpen);
+  b.onclick = () => { bankOpen = !bankOpen; bankAskedAt = Date.now(); ask('bank', {do: 'show', on: bankOpen}); shownRail = ''; shownBank = ''; drawRail(); drawBank(); };
+  return b;
+}
+const bankDo = (doing, more) => ask('bank', {do: doing, place: state.bank.place, ...(more || {})});
+// A card dragged with the pointer onto another card or a folder chip (their data-drop); a press that does not move is a click
+function bankDrag(card, onto, takes, click) {
+  card.onpointerdown = e => {
+    if (e.button !== 0 || e.target.closest('button, input')) return;
+    let moved = false, over = null;
+    const move = m => {
+      if (!moved && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) < 6) return;
+      moved = true; card.classList.add('lifted');
+      const at = document.elementFromPoint(m.clientX, m.clientY), next = at && at.closest(takes);
+      if (over !== next) { if (over) over.classList.remove('over'); over = next && next !== card ? next : null; if (over) over.classList.add('over'); }
+    };
+    const up = () => {
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+      card.classList.remove('lifted'); if (over) over.classList.remove('over');
+      if (!moved) { if (click) click(); } else if (over) onto(over.dataset);
+      shownBank = ''; drawBank();
+    };
+    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+  };
+}
+function bankNameBox(value, cls, max, done) {
+  const input = el('input', cls); input.value = value; input.maxLength = max; input.setAttribute('aria-label', 'Name');
+  let over = false;
+  const end = keep => {
+    if (over) return; over = true; bankNaming = null; shownBank = '';
+    const name = input.value.trim(); if (keep && name && name !== value) done(name);
+    drawBank();
+  };
+  input.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') end(true); if (e.key === 'Escape') end(false); };
+  input.onblur = () => end(true);
+  setTimeout(() => { input.focus(); input.select(); });
+  return input;
+}
+function bankCard(item, label) {
+  const card = el('div', 'bankcard');
+  card.append(el('small', '', label), el('b', '', item.name));
+  if (item.bpm) card.append(el('span', '', Math.round(item.bpm * 10) / 10 + ' BPM'));
+  card.append(el('span', '', item.on + (item.on === 1 ? ' block on' : ' blocks on')));
+  return card;
+}
+function drawBank() {
+  const box = $('bankpane'), bank = state && state.bank;
+  box.hidden = !bankOpen || !!view.full;
+  document.querySelector('.app').classList.toggle('with-bank', !box.hidden);
+  if (!bankOpen || !state) return;
+  // (the editor restarted its reading: asked for again, now and then)
+  if (!bank && Date.now() - bankAskedAt > 3000) { bankAskedAt = Date.now(); ask('bank', {do: 'show', on: true}); }
+  if (bankNaming) return;                                       // (a name being typed is left alone)
+  const key = JSON.stringify([bank, bankFolder]);
+  if (key === shownBank || box.querySelector('.lifted')) return;
+  shownBank = key;
+  if (!bank || bank.error) { box.replaceChildren(el('p', '', bank ? 'The snapshot bank could not be read: ' + bank.error : 'Reading the preset’s snapshots…')); return; }
+  if (bankFolder && !bank.folders.includes(bankFolder)) bankFolder = '';
+  const slots = el('div', 'bankgrid');
+  bank.slots.forEach((slot, i) => {
+    if (!slot) { slots.append(el('div', 'bankcard', 'Snapshot ' + (i + 1))); return; }
+    const card = bankCard(slot, 'Snapshot ' + (i + 1)); if (i === bank.current) card.classList.add('cur');
+    const acts = el('div', 'bankacts'), keep = el('button', '', 'To bank');
+    keep.onclick = () => bankDo('save', {slot: i, folder: bankFolder});
+    acts.append(keep); card.append(acts);
+    card.dataset.drop = 'slot'; card.dataset.slot = i;
+    bankDrag(card, to => bankDo('reorder', {source: i, target: Number(to.slot)}), '[data-drop="slot"]',
+      () => { if (i !== bank.current) ask('snapshot', i); });
+    slots.append(card);
+  });
+  const head = el('h3', '', 'Bank for this preset'), save = el('button', '', 'Save current snapshot');
+  save.onclick = () => bankDo('save', {slot: bank.current, folder: bankFolder});
+  head.append(save);
+  const chips = el('div', 'bankchips');
+  for (const name of ['', ...bank.folders]) {
+    const count = bank.entries.filter(e => !name || e.folder === name).length;
+    const chip = el('button', bankFolder === name ? 'on' : '', (name || 'All') + ' ' + count);
+    chip.dataset.drop = 'folder'; chip.dataset.folder = name;
+    chip.onclick = () => { bankFolder = name; drawBank(); };
+    chips.append(chip);
+  }
+  const add = el('button', '', '+ Folder');
+  add.onclick = () => { bankNaming = 'folder'; add.replaceWith(bankNameBox('', 'newfolder', 24, name => bankDo('newFolder', {name}))); };
+  chips.append(add);
+  const list = el('div', 'bankgrid');
+  for (const entry of bank.entries.filter(e => !bankFolder || e.folder === bankFolder)) {
+    const card = bankCard(entry, entry.folder || 'No folder'); card.dataset.drop = 'entry'; card.dataset.id = entry.id;
+    const acts = el('div', 'bankacts'), rename = el('button', '', 'Rename'), remove = el('button', '', 'Delete');
+    rename.onclick = () => { bankNaming = entry.id; card.querySelector('b').replaceWith(bankNameBox(entry.name, '', 10, name => bankDo('rename', {id: entry.id, name}))); };
+    // (a delete cannot be undone: asked again on the same button)
+    remove.onclick = () => { if (remove.textContent === 'Delete') remove.textContent = 'Really delete?'; else bankDo('delete', {id: entry.id}); };
+    acts.append(rename, remove); card.append(acts);
+    bankDrag(card, to => {
+      if (to.drop === 'slot') bankDo('apply', {id: entry.id, slot: Number(to.slot)});
+      else if (to.drop === 'folder') bankDo('folder', {id: entry.id, folder: to.folder});
+      else {
+        // (dropped on a card further down: after it; further up: before it)
+        const ids = bank.entries.map(e => e.id), from = ids.indexOf(entry.id), at = ids.indexOf(to.id);
+        bankDo('move', {id: entry.id, before: from < at ? ids[at + 1] || null : to.id});
+      }
+    }, '[data-drop]');
+    list.append(card);
+  }
+  const note = bank.tag === 'taken' ? [el('p', '', 'This preset uses its Variax tuning, so the bank stays with this preset’s place: a copy of the preset will not find it.')] : [];
+  box.replaceChildren(el('h3', '', 'On the Floor'), slots, head, ...note, chips,
+    ...(list.children.length ? [list] : [el('p', '', bankFolder ? 'Nothing in this folder yet.' : 'Nothing in the bank yet.')]));
+}
 function drawRail() {
-  const key = JSON.stringify([view, !!options.level, layout, toolPopped]);
+  const key = JSON.stringify([view, !!options.level, layout, toolPopped, bankOpen]);
   if (key === shownRail) return;
   shownRail = key;
   const button = (name, words, icon, cls, title) => {
@@ -3536,12 +3675,12 @@ function drawRail() {
       button('look', 'Floor look', 'floor', '', 'Floor look: in place of the Edit area'),
       ...(options.level ? [button('level', 'Levels', 'level', '', 'Levels: in place of the Edit area')] : []),
       button('library', 'Library', 'library', '', 'The NAM library: every capture you have')];
-    $('toolbox').replaceChildren(el('h3', '', 'Tools'), ...tools);
+    $('toolbox').replaceChildren(el('h3', '', 'Tools'), bankButton(''), ...tools);
     return;
   }
   $('rail').setAttribute('aria-label', 'Library');
   $('rail').replaceChildren(
-    button('presets', 'Presets', 'presets', '', 'The setlist’s presets, beside the chain'),
+    button('presets', 'Presets', 'presets', '', 'The setlist’s presets, beside the chain'), bankButton('un'),
     button('captures', 'Captures', 'capture', '', DRAWERS.captures.hint), button('irs', 'IRs', 'ir', '', DRAWERS.irs.hint), el('div', 'sep'),
     button('tone', 'TONE3000', 'cloud', '', 'Find captures on TONE3000 (the whole work area)'), el('div', 'sep'),
     button('look', 'Floor look', 'floor', 'un', 'Floor look: under the chain'),
@@ -5325,7 +5464,7 @@ function render() {
   syncStage();
   // (the stage's chain is sized to the room its dock leaves: the dock first)
   if (!view.full) { if (layout === 'stage') { drawPanel(); drawChain(); } else { drawChain(); drawPanel(); } } else { drawMini(); if (view.full === 'presets') drawPresetGrid(); }
-  drawLook(); drawLevels(); drawLibrary(); drawTray();
+  drawLook(); drawLevels(); drawLibrary(); drawTray(); drawBank();
   markComing();
   // (Batch 3: nothing shows another setlist any more, the list under the name, the drawer and the view all closed or
   // back: HX Edit's list goes back to the loaded preset's setlist)

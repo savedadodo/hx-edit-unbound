@@ -237,7 +237,8 @@ function installTargetBinding(options = {}) {
   // The Workbench's Bypass and controllers / Snapshot values tabs: the preset's own tree, as HX Edit's controller
   // view reads it (0x1b72cd: dsp -1, the group "controller", the key "dsp0.block1.Gain.@controller"), and the same
   // for "footswitch" and "snapshot0".."snapshot7" (the sections of a preset file). Read-only; undefined when not there.
-  const treePattern = /^(?:controller|footswitch|snapshot[0-7])$/, pathPattern = /^[A-Za-z0-9_ .@+-]{1,120}$/;
+  // ("variax": read for the snapshot bank's tag, snapshot_bank.py)
+  const treePattern = /^(?:controller|footswitch|variax|snapshot[0-7])$/, pathPattern = /^[A-Za-z0-9_ .@+-]{1,120}$/;
   function peekTree(editor, group, key) {
     try {
       if (!editorReady(editor) || !treePattern.test(group) || !pathPattern.test(key)) return undefined;
@@ -303,6 +304,42 @@ function installTargetBinding(options = {}) {
       if (keyName) destroyVariant(keyName);
       if (groupName) destroyVariant(groupName);
     }
+    return true;
+  }
+  // The snapshot bank's tag (snapshot_bank.py): the six Variax string tunings, written only over an unused Variax
+  // setting (custom tuning off, all six zero), each with the kind HX Edit keeps it as, as one undo step, then read
+  // back. Nothing is saved: the preset's Save keeps it, as any other change.
+  function writeTag(editor, tunings) {
+    if (!editorReady(editor) || !Array.isArray(tunings) || tunings.length !== 6 ||
+        tunings.some(t => !Number.isInteger(t) || t < -12 || t > 12)) fail('unsupported bank tag');
+    const read = key => parameter({editor, dsp: -1, blockName: 'variax'}, key);
+    const keys = [1, 2, 3, 4, 5, 6].map(n => `@variax_str${n}tuning`);
+    const before = keys.map(read), custom = read('@variax_customtuning');
+    if (custom.value !== false || before.some(v => v.value !== 0)) fail('the Variax tuning of this preset is in use');
+    if (before.some(v => ![1, 4].includes(v.type))) fail(`unexpected Variax tuning kind ${before.map(v => v.type)}`);
+    const open = new NativeFunction(editorEntry(editor, 0xd4, 0x4ffa80, 'undo-open'), 'int', ['pointer', 'uint'], 'thiscall');
+    const close = new NativeFunction(editorEntry(editor, 0xd8, 0x5044b0, 'undo-close'), 'int', ['pointer', 'int'], 'thiscall');
+    let result = 0;
+    open(editor, 0x80000000);
+    try {
+      for (let i = 0; i < 6 && result >= 0; i++) {
+        let group = null, name = null;
+        const variant = emptyVariant();
+        try {
+          group = string('variax'); name = string(keys[i]);
+          variant.writeU32(before[i].type); variant.add(8).writeS32(tunings[i]);
+          result = writeValue(editor, -1, group, name, variant, 0);
+        } finally {
+          destroyVariant(variant);
+          if (name) destroyVariant(name);
+          if (group) destroyVariant(group);
+        }
+      }
+    } finally {
+      close(editor, result);
+    }
+    if (result < 0) fail(`HX Edit refused the bank tag (${result})`);
+    if (keys.some((key, i) => read(key).value !== tunings[i])) fail('the bank tag did not read back');
     return true;
   }
   // Focus Mode: a value of a block written as HX Edit's own parameter view writes it (0x229c47 -> the setter
@@ -737,7 +774,7 @@ function installTargetBinding(options = {}) {
     }
     return true;
   }
-  return { capture, read, restore, release, peekSlot, peekModel, peekValue, peekGlobal, peekTree, writeTree, recallSnapshot, renameSnapshot, setValue, setValues, setIndex, setModel, addModel, addCapture, undo, redo, canRedo, canUndo,
+  return { capture, read, restore, release, peekSlot, peekModel, peekValue, peekGlobal, peekTree, writeTree, writeTag, recallSnapshot, renameSnapshot, setValue, setValues, setIndex, setModel, addModel, addCapture, undo, redo, canRedo, canUndo,
            removeBlock, moveBlock, moveAcross, moveSplit, selectNode, removeNode, restoreNode };
 }
 

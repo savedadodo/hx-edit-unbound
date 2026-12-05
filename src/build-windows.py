@@ -32,7 +32,7 @@ APP_FILES = (
     'nam_sidebar.py', 'nam_sidebar.js', 'NamLibrary.cs', 'floor_memory.py', 'capture_icons.py',
     'dsp_meter.py', 'dsp_meter.js', 'window_keep.js', 'menu_row.js', 'menu_dark.js', 'setlists.js', 'floor_store.py',
     'focus_view.py', 'focus_view.js', 'focus_view.cs', 'focus_view.html',
-    'pane_controls.js', 'floor_packs.js', 'workbench.py', 'workbench.html', 'workbench_layout.js', 'dsp_costs.py', 'window_frame.py',
+    'pane_controls.js', 'floor_packs.js', 'workbench.py', 'workbench.html', 'workbench_layout.js', 'dsp_costs.py', 'window_frame.py', 'snapshot_bank.py',
 )
 # Pictures the app's patches and the library read at run time (capture_icons, nam_catalog, nav_resources).
 ASSET_FOLDERS = ('nam_capture_icons', 'nam_category_icons', 'nav_images')

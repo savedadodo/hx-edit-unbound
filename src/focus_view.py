@@ -28,6 +28,7 @@ import msgpack
 
 import capture_icons
 import floor_store
+import snapshot_bank
 
 ROOT = Path(__file__).resolve().parent
 PAGE = 'focus_view.html'
@@ -618,6 +619,7 @@ class FocusView:
         self.exe = exe
         self.process = None
         self.on = False
+        self.bank_panel, self.bank_read = snapshot_bank.Panel(), None
         self.on_ready = None          # called once when the page next reports ready (the launcher's switch, S3)
         self.on_shown = None          # called once when the pane's window is first shown over HX Edit (the start-up cover, J4)
         self.window = None
@@ -691,6 +693,27 @@ class FocusView:
         """Whether the pane keeps itself above HX Edit's other child windows (False while a tool's window is placed over
         the Workbench's lower panel)."""
         self.queue.put(('raise', bool(on)))
+
+    def _read_bank(self, value):
+        """The snapshot bank's reading in a state, kept for the page's requests and replaced by what the page draws."""
+        raw = value.get('bank') if isinstance(value, dict) else None
+        self.bank_read = (raw, value.get('preset')) if raw else None
+        if raw:
+            self.state = {**self.state, 'bank': self.bank_panel.view(raw, value.get('preset'))}
+
+    def checked_bank(self, value):
+        """The Workbench's snapshot bank (snapshot_bank.Panel): a change to the bank on this PC is made here; returns
+        the command for focus_view.js, if one is needed."""
+        raw, preset = self.bank_read or (None, None)
+        try:
+            command = self.bank_panel.ask(raw, preset, value)
+        except (OSError, ValueError) as error:
+            self.trace({'type': 'focusView', 'event': 'bank-failed', 'error': str(error)})
+            self.notice(f'The snapshot bank was not changed. {error}')
+            return None
+        if not (isinstance(value, dict) and value.get('do') == 'show'):
+            self.queue.put(('bank', None))
+        return command
 
     def with_pictures(self, state):
         """The state with a picture for every capture: its own when it has one of the pack's, else the one the library
@@ -1178,7 +1201,12 @@ class FocusView:
             self._place()
         elif kind == 'state':
             self.state = self.with_pictures(value)
+            self._read_bank(value)
             self._show_state()
+        elif kind == 'bank':                    # the bank changed on this PC: drawn again from the last reading
+            if self.state is not None and self.bank_read:
+                self.state = {**self.state, 'bank': self.bank_panel.view(*self.bank_read)}
+                self._show_state()
         elif kind == 'dsp':
             self.dsp = value
             self._show_dsp()

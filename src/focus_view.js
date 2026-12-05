@@ -69,6 +69,71 @@ function focusSnapshot(peek, cursor, parameters, namEngines) {
   return {blocks, selected, values};
 }
 
+// The snapshot bank's reading: the preset's eight snapshots as the bank keeps them (snapshot_bank.clean_entry) and the
+// Variax tuning that carries the bank's tag. current: the snapshot that is on, read from the live blocks (HX Edit's
+// record of it may lag). A block's values are the controls snapshots move (their controller is Snapshots, 19).
+// tree(group, key) and live(dsp, id, key) -> a value or undefined. Pure: tests run it.
+function focusBank(tree, live, blocks, current, parameters) {
+  const chain = blocks.filter(block => /^block\d{1,2}$/.test(block.id)).map(block => {
+    const at = `dsp${block.dsp}.${block.id}`;
+    return {block, at, keys: (parameters[block.model] || []).filter(key => tree('controller', `${at}.${key}.@controller`) === 19)};
+  });
+  const kept = value => typeof value === 'number' || typeof value === 'boolean';
+  const slots = [];
+  for (let s = 0; s < 8; s++) {
+    const group = 'snapshot' + s, name = tree(group, '@name');
+    if (typeof name !== 'string') break;
+    const bpm = tree(group, '@tempo'), led = tree(group, '@ledcolor'), found = {};
+    for (const {block, at, keys} of chain) {
+      const on = s === current ? block.enabled : tree(group, `blocks.${at}`), values = {};
+      for (const key of keys) {
+        const value = s === current ? live(block.dsp, block.id, key) : tree(group, `controllers.${at}.${key}.@value`);
+        if (kept(value)) values[key] = value;
+      }
+      found[at] = {model: block.model, ...(typeof on === 'boolean' ? {on} : {}), values};
+    }
+    slots.push({name, bpm: typeof bpm === 'number' ? bpm : null, led: Number.isInteger(led) ? led : null, blocks: found});
+  }
+  const custom = tree('variax', '@variax_customtuning');
+  const tunings = [1, 2, 3, 4, 5, 6].map(n => tree('variax', `@variax_str${n}tuning`));
+  return {slots, current, variax: {custom: custom === undefined ? null : custom, tunings: tunings.map(t => t === undefined ? null : t)}};
+}
+
+// What it takes to put bank snapshots into the preset's slots, from a fresh focusBank reading. want: {slot, entry} (a
+// bank snapshot dropped on a slot) or {source, target} (a slot dragged to another place: the ones between shift, as a
+// list does). Only what the preset has now is written: a block that is gone or is another model, and a control that
+// snapshots no longer move (writing it would change every snapshot), are left out. Tempo, colour and footswitch
+// assignments stay with the slot. Returns {list: [{to, name or null, writes: [{dsp, id, key, value}]}], missing}, the
+// snapshot that is on first. Pure: tests run it.
+function focusSlotPlan(reading, want) {
+  const count = reading.slots.length, there = n => Number.isInteger(n) && n >= 0 && n < count;
+  let pairs = [];
+  if (want.entry) { if (there(want.slot)) pairs = [[want.slot, want.entry]]; }
+  else if (there(want.source) && there(want.target)) {
+    const order = [...reading.slots.keys()];
+    order.splice(want.target, 0, ...order.splice(want.source, 1));
+    pairs = order.map((from, to) => from === to ? null : [to, reading.slots[from]]).filter(Boolean);
+  }
+  const list = [], missing = new Set();
+  for (const [to, wanted] of pairs) {
+    const here = reading.slots[to], writes = [];
+    for (const [at, block] of Object.entries(wanted.blocks)) {
+      const now = here.blocks[at], place = /^dsp([01])\.(block\d{1,2})$/.exec(at);
+      if (!place || !now || now.model !== block.model) { missing.add(at); continue; }
+      const dsp = Number(place[1]), id = place[2];
+      if (typeof block.on === 'boolean' && block.on !== now.on) writes.push({dsp, id, key: '@enabled', value: block.on});
+      for (const [key, value] of Object.entries(block.values || {})) {
+        if (!Object.hasOwn(now.values, key)) missing.add(at + '.' + key);
+        else if (!focusSameValue(now.values[key], value)) writes.push({dsp, id, key, value});
+      }
+    }
+    const name = wanted.name !== here.name ? wanted.name : null;
+    if (writes.length || name !== null) list.push({to, name, writes});
+  }
+  list.sort((a, b) => (b.to === reading.current) - (a.to === reading.current));
+  return {list, missing: [...missing]};
+}
+
 // The selected block: the preset's own cursor (global "@cursor_dsp" / "@cursor_group", which HX Edit writes with every
 // click on its chain, on either of its tabs, and when the Floor selects), else the edit panel's (toneView.cursorBlock).
 // {dsp, block} or what the panel gave. Pure: tests run it.
@@ -687,6 +752,7 @@ function installFocusView(options, parts) {
   // preset or changes device (the event hook marks it), when the loaded preset or the editor is another, or when the
   // panes are turned off (set).
   let gridJob = null;
+  let bankShown = false, bank = null;    // the snapshot bank panel is open on the page; its last reading
   const GRID_LANDED_MS = 1000, GRID_LATEST_MS = 5000;     // as Levels: nam_level_flow LANDED, and its 5 s for a recall
   function gridPreset() {
     try { const read = namView.presetHeader?.(); return read && Number.isInteger(read.setlist) && Number.isInteger(read.preset) ? read.setlist + ':' + read.preset : null; }
@@ -696,18 +762,47 @@ function installFocusView(options, parts) {
     const job = gridJob;
     let snapshot, value;
     try { snapshot = targetBinding.peekGlobal(editor, 'global', '@current_snapshot'); } catch (_) { snapshot = undefined; }
-    if (job.stage === 'written') { try { value = targetBinding.peekValue(editor, job.dsp, job.id, job.key); } catch (_) { value = undefined; } }
+    if (job.stage === 'written') {
+      try {
+        // (a snapshot bank's change, job.list: over when every one of the slot's values reads back)
+        value = job.list ? job.list[0].writes.every(w => focusSameValue(targetBinding.peekValue(editor, w.dsp, w.id, w.key), w.value))
+                         : targetBinding.peekValue(editor, job.dsp, job.id, job.key);
+      } catch (_) { value = undefined; }
+    }
     const same = !editor.isNull() && (editor === job.editor || (typeof editor.equals === 'function' && editor.equals(job.editor)));
     const step = focusGridStep(job, {snapshot, preset: job.moved ? null : gridPreset(), editor: same, value}, Date.now(), GRID_LANDED_MS, GRID_LATEST_MS);
     gridJob = step.job;
     if (step.do === 'wait') return;
     changed = true;
     const where = 'snapshot ' + (job.to + 1);
-    send({type: 'toneTrace', reason: 'focus-view', stage: 'grid-' + step.do, why: step.why || null, from: job.from, to: job.to, key: job.key, ms: Date.now() - job.at});
+    if (!job.back) send({type: 'toneTrace', reason: 'focus-view', stage: 'grid-' + step.do, why: step.why || null, from: job.from, to: job.to, key: job.key, ms: Date.now() - job.at});
+    if (job.list && step.do === 'restore' && !step.why) {
+      // the next slot of a snapshot bank's change, or back to the one that was on
+      if (job.list.length > 1) slotNext(job.list.slice(1), job.from, job.preset, snapshot, job.list[0], job.names);
+      else if (job.to === job.from) { gridJob = null; slotNames(job.names); }
+      else { targetBinding.recallSnapshot(editor, job.from); gridJob = {...step.job, left: job.list[0]}; }
+      return;
+    }
+    // (the slot left last is looked at once the Floor has moved on: before the next one is written, and at the end)
+    if (job.list && step.do === 'done' && !step.why && !job.lost) {
+      if (job.left && Date.now() - (job.back || Date.now()) < GRID_LANDED_MS) { gridJob = {...job, back: job.back || Date.now()}; return; }
+      if (job.left && !slotKept(job.left)) slotLost(job.left);
+      else slotNames(job.names);
+      return;
+    }
+    if (job.list && step.do === 'write' && job.left && !slotKept(job.left)) {
+      slotLost(job.left);
+      gridJob = {...step.job, stage: 'returning', lost: true, at: Date.now()};
+      targetBinding.recallSnapshot(editor, job.from);
+      return;
+    }
     if (step.do === 'write') {
       try {
-        targetBinding.setValue(editor, job.dsp, job.id, job.key, job.value, 'single');
-        finish(editor, job.dsp, job.id, job.key, job.value);
+        if (job.list) slotWrite(job.list[0]);
+        else {
+          targetBinding.setValue(editor, job.dsp, job.id, job.key, job.value, 'single');
+          finish(editor, job.dsp, job.id, job.key, job.value);
+        }
       } catch (error) {
         send({type: 'toneTrace', reason: 'focus-view', stage: 'grid-write-failed', error: String(error.message)});
         send({type: 'dspNotice', text: `HX Edit did not set that value in ${where}.`});
@@ -723,6 +818,54 @@ function installFocusView(options, parts) {
       send({type: 'dspNotice', text: step.written ? `Another preset or device came up while that value was set in ${where}.` :
                                                     `Another preset or device came up; nothing was changed in ${where}.`});
     } else if (step.why === 'not-returned') send({type: 'dspNotice', text: `HX Edit did not go back to snapshot ${job.from + 1}.`});
+  }
+  // A snapshot bank's change to the preset's slots (focusSlotPlan): one slot at a time, each recalled, written and read
+  // back as a Snapshot values grid change is (gridJob with a list), then the snapshot that was on comes back.
+  // A Floor set to discard snapshot edits drops a slot's new values the moment it is left (live 2026-12-05, a bypass
+  // clicked by hand too), so each slot left is read back from the preset's own record. The names are written last, once
+  // every slot has kept its values: on such a Floor nothing is left half changed.
+  function slotKept(item) {
+    return item.writes.every(w => {
+      const at = `dsp${w.dsp}.${w.id}`;
+      return focusSameValue(targetBinding.peekTree(editor, 'snapshot' + item.to,
+                                                   w.key === '@enabled' ? `blocks.${at}` : `controllers.${at}.${w.key}.@value`), w.value);
+    });
+  }
+  function slotLost(item) {
+    send({type: 'toneTrace', reason: 'focus-view', stage: 'bank-slots-lost', slot: item.to});
+    send({type: 'dspNotice', text: `The Floor did not keep the change to snapshot ${item.to + 1}. Set Global Settings > Preferences > Snapshot Edits to Recall.`});
+  }
+  function slotNames(names) {
+    for (const item of names || []) targetBinding.renameSnapshot(editor, item.to, item.name);
+  }
+  function slotWrite(item) {
+    for (const w of item.writes) {
+      targetBinding.setValue(editor, w.dsp, w.id, w.key, w.value, 'single');
+      finish(editor, w.dsp, w.id, w.key, w.value);
+    }
+  }
+  function slotNext(list, from, preset, snapshot, left = null, names = []) {
+    const to = list[0].to, here = snapshot === to;
+    if (!here) targetBinding.recallSnapshot(editor, to);
+    gridJob = {stage: 'landing', list, left, names, from, to, value: true, key: 'bank', preset, editor, at: Date.now() - (here ? GRID_LANDED_MS : 0)};
+  }
+  function slots(command) {
+    if (editor.isNull() || gridPreset() !== command.place) { send({type: 'toneTrace', reason: 'focus-view', stage: 'bank-slots-skipped'}); return; }
+    endDrag('a snapshot bank change');
+    // (read now: the pane's last reading may be older than a knob just turned)
+    const peek = (dsp, id, key) => targetBinding.peekValue(editor, dsp, id, key);
+    const current = targetBinding.peekGlobal(editor, 'global', '@current_snapshot');
+    if (!Number.isInteger(current)) throw new Error('the snapshot that is on could not be read');
+    const reading = focusBank((group, key) => targetBinding.peekTree(editor, group, key), peek,
+                              focusSnapshot(peek, null, parameters, namEngines).blocks, current, parameters);
+    const {list, missing} = focusSlotPlan(reading, command);
+    changed = true;
+    send({type: 'toneTrace', reason: 'focus-view', stage: 'bank-slots', slots: list.map(item => [item.to, item.writes.length]), missing});
+    if (missing.length) send({type: 'dspNotice', text: `Left out, as this preset does not have them: ${missing.length} of the snapshot's blocks or controls.`});
+    // (a name alone needs no recall)
+    const names = list.filter(item => item.name !== null), valued = list.filter(item => item.writes.length);
+    if (valued.length) slotNext(valued, current, command.place, current, null, names);
+    else slotNames(names);
   }
   function change(command) {
     if (editor.isNull()) { send({type: 'toneTrace', reason: 'focus-view', stage: 'chain-skipped', action: command.action}); return; }
@@ -996,6 +1139,22 @@ function installFocusView(options, parts) {
           if (!editor.isNull()) targetBinding.recallSnapshot(editor, command.index);
           changed = true;
           send({type: 'toneTrace', reason: 'focus-view', stage: 'snapshot', index: command.index});
+        } else if (command.action === 'bankShow') {
+          bankShown = command.on === true; changed = true;
+        } else if (command.action === 'bankSlots') {
+          try { slots(command); }
+          catch (error) {
+            gridJob = null; changed = true;
+            send({type: 'toneTrace', reason: 'focus-view', stage: 'bank-slots-failed', error: String(error.message)});
+            send({type: 'dspNotice', text: 'HX Edit did not change the snapshots.'});
+          }
+        } else if (command.action === 'bankTag') {
+          changed = true;
+          try { if (!editor.isNull()) targetBinding.writeTag(editor, command.tunings); send({type: 'toneTrace', reason: 'focus-view', stage: 'bank-tag'}); }
+          catch (error) {
+            send({type: 'toneTrace', reason: 'focus-view', stage: 'bank-tag-failed', error: String(error.message)});
+            send({type: 'dspNotice', text: 'The bank is saved on this PC, but this preset did not take its tag: a copy of it will not find the bank.'});
+          }
         } else if (command.action === 'look') {
           // The Workbench looks at another setlist: HX Edit's list is asked for its names (setlists.js look: nothing
           // is loaded). The list's rows are then followed until they have that setlist's names (focusLookStep).
@@ -1194,6 +1353,13 @@ function installFocusView(options, parts) {
       }
       if (!chosen) assign = null;
       state.assign = assign && chosen && assign.dsp === chosen.dsp && assign.id === chosen.id ? assign : null;
+      // The snapshot bank's reading, while the page shows its panel (read with each full reading, kept between them)
+      if (!bankShown) bank = null;
+      else if (full) {
+        try { bank = focusBank((group, key) => targetBinding.peekTree(editor, group, key), peek, state.blocks, state.snapshot, parameters); }
+        catch (error) { bank = null; send({type: 'toneTrace', reason: 'focus-view', stage: 'bank-read-failed', error: String(error.message)}); }
+      }
+      state.bank = bank;
       if (reports > 0) { reports--; send({type: 'toneTrace', reason: 'focus-view', stage: full ? 'read' : 'read-values', ms: Date.now() - began, blocks: state.blocks.length, selected: !!state.selected}); }
       if (full) {
         const key = state.preset ? state.preset.setlist + ':' + state.preset.number : '';
@@ -1360,6 +1526,18 @@ function installFocusView(options, parts) {
                  (typeof value.value === 'boolean' || Number.isFinite(value.value))) {
         focusQueue(writes, {dsp: value.dsp, id: value.id, key: value.key, value: value.value, phase: value.phase});
         queued = false; ask();
+      } else if (on && value.action === 'bankShow' && typeof value.on === 'boolean' && writes.length < 32) {
+        writes.push({action: 'bankShow', on: value.on});
+        queued = false; ask();
+      } else if (on && value.action === 'bankSlots' && typeof value.place === 'string' && writes.length < 32 &&
+                 (value.entry ? Number.isInteger(value.slot) && typeof value.entry.blocks === 'object'
+                              : Number.isInteger(value.source) && Number.isInteger(value.target))) {
+        writes.push({action: 'bankSlots', place: value.place, slot: value.slot, entry: value.entry, source: value.source, target: value.target});
+        queued = false; ask();
+      } else if (on && value.action === 'bankTag' && Array.isArray(value.tunings) && value.tunings.length === 6 &&
+                 value.tunings.every(t => Number.isInteger(t) && t >= -12 && t <= 12) && writes.length < 32) {
+        writes.push({action: 'bankTag', tunings: value.tunings});
+        queued = false; ask();
       } else if (on && value.action === 'snapshot' && Number.isInteger(value.index) && value.index >= 0 && value.index <= 7 && writes.length < 32) {
         writes.push({action: 'snapshot', index: value.index});
         queued = false; ask();
@@ -1446,5 +1624,5 @@ function installFocusView(options, parts) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { focusGridStep, focusSameValue, focusStepsGone, focusPreviewSteps, focusPreviewChain, focusViewGuards, focusSnapshot, focusValues, focusChainPoint, focusFirstBlock, focusPaneBounds, focusPresetNames, focusLookStep, focusQueue, focusRoom, focusMeasured, focusCostKey, focusAssign, focusCursor, focusCaptures, focusAddMade, focusRefusal, focusStripDue, focusStripTrace, FOCUS_STRIP_CHECK_MS, installFocusView };
+  module.exports = { focusGridStep, focusSameValue, focusStepsGone, focusPreviewSteps, focusPreviewChain, focusViewGuards, focusSnapshot, focusValues, focusChainPoint, focusFirstBlock, focusPaneBounds, focusPresetNames, focusLookStep, focusQueue, focusRoom, focusMeasured, focusCostKey, focusAssign, focusBank, focusSlotPlan, focusCursor, focusCaptures, focusAddMade, focusRefusal, focusStripDue, focusStripTrace, FOCUS_STRIP_CHECK_MS, installFocusView };
 }
